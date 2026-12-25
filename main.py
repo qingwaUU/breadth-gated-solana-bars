@@ -1,27 +1,33 @@
-"""Liquidity-aware target-weight rotation for Solana 1H paper bars.
+"""Patient washout sniper with a liquid trend core — Solana 1H bars.
 
 Entry for agent-fun/bars-replay/v1 (hourly bars, 1-bar latency,
 10bps fee + 5bps slippage per side, 25% max weight per symbol,
 long only, ranked by net PnL on a future unseen 72h window, prize
 only above the buy-and-hold baseline).
 
-Why this design: on this template the fill price moves against the
-order by constant-product pool impact, so a cap-sized order into a
-shallow memecoin pool pays for its own size twice (in and out, plus
-the end-of-window flatten). Earlier attempts sized by weight cap and
-ignored depth. This bot inverts the priority:
+Why this design (att4): the dev leaderboard's top is schedule
+fitting that cannot run on the unseen final window; the causal lane
+that actually prints is washout buying. Earlier attempts here bought
+capitulation baskets broadly and held bounces too long (att1), or
+chased cross-sectional momentum and paid rotation impact (att3).
+Att4 inverts both:
 
-1. A target-weight book from cross-sectional momentum (6h/12h/24h),
-   top-3 positive-momentum names, inverse-volatility scaled.
-2. Regime exposure from universe breadth: near-full in a broad
-   uptrend, mostly cash in a broad downtrend. For a long-only book
-   that must beat buy-and-hold, cash in down regimes is the edge.
-3. Micro-tranche execution: every order is capped so its estimated
-   pool impact stays near 30bps, using the bar's pool depth. Names
-   too shallow for even a floor tranche are skipped, not forced.
-4. Rebalancing only on meaningful drift, hard/trailing stops, and
-   tranche pre-flattening over the last scored bars so the harness
-   flatten never dumps a full position into a shallow pool.
+1. Liquid core for participation: SOL/WETH/JITOSOL only, bought
+   only while their own trend is up (12h return positive, price
+   above the 24h mean), ~16% target each, exited on trend break.
+   It exists so a rising window is not forfeited to cash.
+2. Washout sniper for edge: a name down hard (>=7% in 6h or >=11%
+   in 12h) that has stopped falling (bounce-confirm bar, no new
+   6h low) while the universe 3h median is no longer collapsing.
+   First tranche 13%, one 8% add only on a further stabilised dip.
+   At most 2 sniper names at once, 6 entries per window: patience
+   is the position, churn was the old leak.
+3. Bounces are harvested fast: +5% take-profit, trailing stop once
+   +3.5% green, -6.5% hard stop, 16h max hold on sniper names.
+4. Execution respects pool depth: orders are impact-capped from
+   the bar's c_depth, positions capped near 3% of pool depth, and
+   the book pre-flattens in tranches so the harness end-flatten
+   never dumps a full position into a shallow pool.
 5. Small probes guarantee the 8-trade guardrail in a quiet window.
 
 Single file, Python standard library only, deterministic: decisions
@@ -32,41 +38,44 @@ or randomness is read, so two runs reply byte-identically.
 import json
 import sys
 
-# ---- signal / target book ----
-HORIZONS = ((6, 0.45), (12, 0.35), (24, 0.20))  # hours, score weight
-TOP_NAMES = 4
-MAX_WEIGHT = 0.24          # just under the 25% harness cap
-MIN_SCORE = 0.002          # absolute momentum floor for any weight
-DRIFT_MIN = 0.015          # buy drift threshold, fraction of equity
-SELL_DRIFT_MIN = 0.060     # hold winners: trim only on large drift
-REBAL_COOLDOWN = 3         # bars between rebalances of one name
+# ---- liquid core ----
+CORE_SYMBOLS = ("SOL", "WETH", "JITOSOL")
+CORE_TARGET = 0.16         # per-name target weight when trend is up
+CORE_TREND_BARS = 12
+CORE_MEAN_BARS = 24
+CORE_EXIT_R12 = -0.015     # trend break: 12h return below this exits
 
-# ---- regime exposure (fraction of equity targeted long) ----
-EXP_STRONG = 0.95
-EXP_MILD = 0.85
-EXP_FLAT = 0.65
-EXP_DOWN = 0.15
+# ---- washout sniper ----
+FLUSH_6H = -0.07
+FLUSH_12H = -0.11
+BOUNCE_MIN_R1 = -0.004     # last bar no worse than this
+MED3_FLOOR = -0.015        # universe 3h median must be above this
+SNIPER_FIRST = 0.13
+SNIPER_ADD = 0.08
+SNIPER_ADD_DIP = -0.04     # add only this far under blended cost
+SNIPER_MAX_NAMES = 2
+SNIPER_MAX_ENTRIES = 6
+SNIPER_TAKE_PROFIT = 0.05
+SNIPER_MAX_HOLD = 16
 
-# ---- execution: impact-capped micro-tranches ----
-IMPACT_TARGET_BPS = 70     # cap each order near this pool impact
-IMPACT_SKIP_BPS = 120      # skip a name if a floor tranche costs more
-TRANCHE_MAX = 0.16         # never move more than 16% of equity per bar/name
-TRANCHE_MIN = 0.015        # floor tranche, still impact-checked
-SLIPPAGE_BPS = 400         # max move from latest close we accept
-
-# ---- risk / window ----
-HARD_STOP = -0.08
-TRAIL_ARM = 0.05
-TRAIL_GAP = 0.035
-DD_DERISK = -0.07
-DD_HALT = -0.12
+# ---- shared risk / execution ----
+MAX_WEIGHT = 0.24
+HARD_STOP = -0.065
+TRAIL_ARM = 0.035
+TRAIL_GAP = 0.02
+IMPACT_TARGET_BPS = 70
+IMPACT_SKIP_BPS = 140
+TRANCHE_MAX = 0.16
+SLIPPAGE_BPS = 400
+DD_DERISK = -0.06
+DD_HALT = -0.10
 SCORED_BARS = 72
-FLATTEN_FROM = 67          # scored seq: start tranche pre-flatten
-LAST_BUY = 64              # scored seq: no new buys after this
+FLATTEN_FROM = 67
+LAST_BUY = 62
 PROBE_FROM = 24
 PROBE_WEIGHT = 0.02
 PROBE_HOLD = 3
-MIN_NOTIONAL = 2_000_000   # quote units ($2), above the $1 harness min
+MIN_NOTIONAL = 2_000_000
 
 
 class Holding:
@@ -133,24 +142,16 @@ class State:
         return room if room > 0 else 0
 
     def impact_bps(self, symbol, amount):
-        """Estimated pool impact (bps) of a trade worth `amount` quote units."""
         bar = self.latest.get(symbol)
         if bar is None or amount <= 0:
             return None
         depths = [int(d) for d in bar["c_depth"]]
         if not depths or min(depths) <= 0:
             return None
-        # impact factor M-1 = a/D1 (+ a/D2 ...); amount and depths are
-        # both in USDC raw (micro) units, so the ratio is dimensionless
         per_unit = sum(1.0 / d for d in depths)
         return amount * per_unit * 10_000
 
     def impact_capped_amount(self, symbol, want):
-        """Largest amount <= want whose estimated impact fits the target.
-
-        Returns 0 when even a floor tranche would pay too much impact:
-        a shallow name is skipped, never forced.
-        """
         if want < MIN_NOTIONAL:
             return 0
         impact = self.impact_bps(symbol, want)
@@ -166,6 +167,15 @@ class State:
             return MIN_NOTIONAL
         return 0
 
+    def depth_usd(self, symbol):
+        bar = self.latest.get(symbol)
+        if bar is None:
+            return None
+        depths = [int(d) for d in bar["c_depth"]]
+        if not depths or min(depths) <= 0:
+            return None
+        return 1.0 / sum(1.0 / d for d in depths) / 10 ** self.quote_scale
+
     def client_id(self):
         cid = "o%d" % self._next_id
         self._next_id += 1
@@ -175,21 +185,27 @@ class State:
 class Bot:
     def __init__(self):
         self.history = {}        # symbol -> [closes]
-        self.peak_pnl = {}       # symbol -> best pnl fraction seen
-        self.cooldown_until = {}  # scored seq
-        self.probe_exit = {}     # symbol -> scored seq to sell probe
-        self.probe_names = set()
+        self.peak_pnl = {}
+        self.sleeve = {}         # symbol -> "core" | "sniper" | "probe"
+        self.entry_seq = {}
+        self.added = set()       # sniper names that used their add
+        self.cooldown_until = {}
+        self.probe_exit = {}
+        self.probe_sent = {}
+        self.sniper_entries = 0
         self.filled_trades = 0
         self.peak_equity = None
-        self.last_rebal = {}     # symbol -> scored seq of last rebalance
-        self.probe_sent = {}     # symbol -> scored seq probe order sent
 
-    # ---------- signal helpers ----------
     def ret(self, symbol, bars):
         hist = self.history.get(symbol) or []
         if len(hist) <= bars or hist[-1 - bars] <= 0:
             return None
         return hist[-1] / hist[-1 - bars] - 1.0
+
+    def mean(self, symbol, bars):
+        hist = self.history.get(symbol) or []
+        window = hist[-bars:]
+        return sum(window) / len(window) if window else None
 
     def volatility(self, symbol, bars=12):
         hist = self.history.get(symbol) or []
@@ -198,97 +214,41 @@ class Bot:
                  if hist[i - 1] > 0]
         return sum(moves) / len(moves) if moves else 0.02
 
-    def universe(self, symbols, bars):
-        rets = {}
-        for sym in symbols:
-            r = self.ret(sym, bars)
-            if r is not None:
-                rets[sym] = r
+    def universe_median(self, symbols, bars):
+        rets = sorted(r for r in (self.ret(s, bars) for s in symbols)
+                      if r is not None)
         if len(rets) < 4:
-            return None, 0, rets
-        ordered = sorted(rets.values())
-        n = len(ordered)
-        median = ordered[n // 2] if n % 2 else 0.5 * (ordered[n // 2 - 1] + ordered[n // 2])
-        breadth = sum(1 for r in rets.values() if r > 0)
-        return median, breadth, rets
-
-    def scores(self, symbols):
-        """Momentum score per symbol, horizons shrunk to available history."""
-        out = {}
-        for sym in symbols:
-            hist = self.history.get(sym) or []
-            total_w = 0.0
-            acc = 0.0
-            for bars, weight in HORIZONS:
-                use = min(bars, len(hist) - 1)
-                if use < 2:
-                    continue
-                r = self.ret(sym, use)
-                if r is None:
-                    continue
-                # scale a shortened horizon to its full-window equivalent
-                acc += weight * r * (bars / use) ** 0.5
-                total_w += weight
-            if total_w > 0:
-                out[sym] = acc / total_w
-        return out
-
-    def depth_usd(self, state, symbol):
-        bar = state.latest.get(symbol) if state is not None else None
-        if bar is None:
             return None
-        depths = [int(d) for d in bar["c_depth"]]
-        if not depths or min(depths) <= 0:
-            return None
-        # two-hop impact adds reciprocals: effective depth is harmonic
-        return 1.0 / sum(1.0 / d for d in depths) / 10 ** state.quote_scale
+        n = len(rets)
+        return rets[n // 2] if n % 2 else 0.5 * (rets[n // 2 - 1] + rets[n // 2])
 
-    def target_book(self, symbols, state=None):
-        """symbol -> target weight fraction, regime-scaled."""
-        med6, breadth6, _ = self.universe(symbols, 6)
-        med12, breadth12, _ = self.universe(symbols, 12)
-        if (med12 is not None and med12 >= 0.015 and breadth12 >= 5) or (med6 is not None and med6 >= 0.010 and breadth6 >= 5):
-            exposure = EXP_STRONG
-        elif med6 is not None and med6 >= 0.002 and breadth6 >= 4:
-            exposure = EXP_MILD
-        elif med6 is not None and med6 <= -0.030 and breadth6 <= 2:
-            exposure = 0.0
-        elif med6 is not None and med6 <= -0.010:
-            exposure = EXP_DOWN
-        else:
-            exposure = EXP_FLAT
-        if exposure <= 0:
-            return {}
-        score = self.scores(symbols)
-        ranked = sorted(
-            ((s, v) for s, v in score.items() if v >= MIN_SCORE),
-            key=lambda kv: (-kv[1], kv[0]))
-        if exposure <= EXP_DOWN:
-            ranked = ranked[:1]
-        else:
-            ranked = ranked[:TOP_NAMES]
-        if not ranked:
-            return {}
-        raw = {}
-        for sym, value in ranked:
-            depth = self.depth_usd(state, sym)
-            # liquidity tilt: a shallow pool must earn its place with a
-            # much stronger signal, because every rotation pays impact
-            tilt = 1.0 if depth is None else min(1.0, (depth / 500_000) ** 0.25)
-            raw[sym] = value / max(self.volatility(sym), 0.004) * tilt
-        total = sum(raw.values())
-        book = {}
-        for sym, weight in raw.items():
-            cap = MAX_WEIGHT
-            depth = self.depth_usd(state, sym)
-            if depth is not None and state is not None and state.equity > 0:
-                # never hold more than ~2.5% of the pool: exit impact
-                cap = min(cap, depth * 0.025 * 10 ** state.quote_scale
-                          / state.equity)
-            book[sym] = min(cap, exposure * weight / total)
-        return book
+    def core_trend_up(self, symbol):
+        r6 = self.ret(symbol, 6)
+        r12 = self.ret(symbol, CORE_TREND_BARS)
+        hist = self.history.get(symbol) or []
+        mean = self.mean(symbol, CORE_MEAN_BARS)
+        if not hist or mean is None:
+            return False
+        fast = r6 is not None and r6 > 0.005 and hist[-1] > mean
+        slow = r12 is not None and r12 > 0 and hist[-1] > mean
+        return fast or slow
 
-    # ---------- main decision ----------
+    def washout_ready(self, symbol, med3):
+        """Flushed hard, stopped falling, universe no longer collapsing."""
+        r6 = self.ret(symbol, 6)
+        r12 = self.ret(symbol, 12)
+        r1 = self.ret(symbol, 1)
+        hist = self.history.get(symbol) or []
+        if r1 is None or med3 is None or med3 <= MED3_FLOOR:
+            return False
+        flushed = (r6 is not None and r6 <= FLUSH_6H) or \
+                  (r12 is not None and r12 <= FLUSH_12H)
+        if not flushed or r1 < BOUNCE_MIN_R1:
+            return False
+        if len(hist) >= 7 and hist[-1] <= min(hist[-7:-1]):
+            return False  # still making new lows: not a bounce yet
+        return True
+
     def on_batch(self, state, batch):
         for bar in batch["bars"]:
             self.history.setdefault(bar["symbol"], []).append(int(bar["c"]))
@@ -308,15 +268,12 @@ class Bot:
 
         symbols = sorted(state.symbols.keys())
         held = dict(state.positions)
-        for sym in list(self.probe_names):
-            if sym not in held and seq - self.probe_sent.get(sym, seq) > 2:
-                self.probe_names.discard(sym)  # probe buy never filled
-                self.probe_exit.pop(sym, None)
-        for sym in list(self.peak_pnl):
-            if sym not in held:
+        for sym in list(self.sleeve):
+            if sym not in held and seq - self.entry_seq.get(sym, seq) > 2:
+                self.sleeve.pop(sym, None)
                 self.peak_pnl.pop(sym, None)
-                self.probe_names.discard(sym)
                 self.probe_exit.pop(sym, None)
+                self.added.discard(sym)
 
         orders = []
         sold = set()
@@ -331,102 +288,140 @@ class Bot:
             return True
 
         def sell_value(sym, want_value):
-            """Sell roughly want_value quote units, impact-tranched."""
             holding = held.get(sym)
             if holding is None:
                 return False
-            total_value = state.value(sym, holding.qty)
-            if total_value <= 0:
+            total = state.value(sym, holding.qty)
+            if total <= 0:
                 return False
             amount = state.impact_capped_amount(sym, int(want_value))
             if amount <= 0:
-                amount = MIN_NOTIONAL  # exits still progress in a shallow pool
-            if amount >= total_value * 0.92:
+                amount = MIN_NOTIONAL
+            if amount >= total * 0.92:
                 return sell(sym, holding.qty)
-            qty = int(holding.qty * amount / total_value)
-            return sell(sym, max(qty, 1))
+            return sell(sym, max(int(holding.qty * amount / total), 1))
 
-        # ---- stops and probe exits first ----
+        # ---- exits first ----
         for sym in sorted(held):
             holding = held[sym]
             value = state.value(sym, holding.qty)
             pnl = value / holding.cost - 1.0 if holding.cost > 0 else 0.0
             if pnl > self.peak_pnl.get(sym, -9.9):
                 self.peak_pnl[sym] = pnl
-            if sym in self.probe_names:
+            sleeve = self.sleeve.get(sym, "core")
+            age = seq - self.entry_seq.get(sym, seq)
+            if sleeve == "probe":
                 if seq >= self.probe_exit.get(sym, seq + 1) or pnl <= -0.02:
                     sell(sym, holding.qty)
                 continue
             if pnl <= HARD_STOP:
-                sell_value(sym, value)  # tranched unless the pool can take it
+                sell_value(sym, value)
                 self.cooldown_until[sym] = seq + 10
-            elif self.peak_pnl[sym] >= TRAIL_ARM and pnl <= self.peak_pnl[sym] - TRAIL_GAP:
+            elif sleeve == "sniper" and pnl >= SNIPER_TAKE_PROFIT:
+                sell(sym, holding.qty)
+                self.cooldown_until[sym] = seq + 6
+            elif self.peak_pnl[sym] >= TRAIL_ARM and \
+                    pnl <= self.peak_pnl[sym] - TRAIL_GAP:
                 sell_value(sym, value)
                 self.cooldown_until[sym] = seq + 6
+            elif sleeve == "sniper" and age >= SNIPER_MAX_HOLD:
+                sell_value(sym, value)
+                self.cooldown_until[sym] = seq + 6
+            elif sleeve == "core":
+                r12 = self.ret(sym, CORE_TREND_BARS)
+                if r12 is not None and r12 <= CORE_EXIT_R12:
+                    sell_value(sym, value)
+                    self.cooldown_until[sym] = seq + 6
 
-        # ---- pre-flatten: never let the harness dump a full book ----
+        # ---- pre-flatten in tranches ----
         if seq >= FLATTEN_FROM:
             bars_left = max(1, SCORED_BARS - seq)
             for sym in sorted(held):
-                if sym in sold:
-                    continue
-                value = state.value(sym, held[sym].qty)
-                sell_value(sym, value / bars_left * 1.15)
+                if sym not in sold:
+                    value = state.value(sym, held[sym].qty)
+                    sell_value(sym, value / bars_left * 1.15)
             return orders[:state.max_orders]
 
-        # ---- target-weight rebalancing in micro-tranches ----
-        book = self.target_book(symbols, state)
-        if drawdown <= DD_HALT:
-            book = {}
-        elif drawdown <= DD_DERISK:
-            book = {s: w * 0.5 for s, w in book.items()}
-
         cash_left = int(state.cash * 0.98)
-        for sym in symbols:
-            if sym in self.probe_names:
-                continue
-            target = book.get(sym, 0.0) * equity
-            holding = held.get(sym)
-            current = state.value(sym, holding.qty) if holding else 0
-            drift = target - current
-            if seq - self.last_rebal.get(sym, -99) < REBAL_COOLDOWN:
-                continue
-            if drift < -SELL_DRIFT_MIN * equity and sym not in sold:
-                if sell_value(sym, min(-drift, TRANCHE_MAX * equity)):
-                    self.last_rebal[sym] = seq
-            elif (drift > DRIFT_MIN * equity and seq <= LAST_BUY
-                    and seq >= self.cooldown_until.get(sym, -1)):
-                want = int(min(drift, TRANCHE_MAX * equity))
-                amount = state.impact_capped_amount(sym, want)
-                amount = min(amount, state.weight_room(sym), cash_left)
-                if amount >= MIN_NOTIONAL:
-                    orders.append({
-                        "side": "buy", "client_id": state.client_id(),
-                        "symbol": sym,
-                        "notional_quote_units": str(int(amount)),
-                        "max_slippage_bps": SLIPPAGE_BPS})
-                    cash_left -= amount
-                    self.last_rebal[sym] = seq
+
+        def buy(sym, weight, sleeve):
+            nonlocal cash_left
+            want = int(min(weight, TRANCHE_MAX) * equity)
+            depth = state.depth_usd(sym)
+            if depth is not None:
+                pool_cap = int(depth * 0.03 * 10 ** state.quote_scale)
+                want = min(want, max(pool_cap, MIN_NOTIONAL))
+            amount = state.impact_capped_amount(sym, want)
+            amount = min(amount, state.weight_room(sym), cash_left)
+            if amount < MIN_NOTIONAL:
+                return False
+            orders.append({
+                "side": "buy", "client_id": state.client_id(),
+                "symbol": sym,
+                "notional_quote_units": str(int(amount)),
+                "max_slippage_bps": SLIPPAGE_BPS})
+            cash_left -= amount
+            if sym not in held:
+                self.sleeve[sym] = sleeve
+                self.entry_seq[sym] = seq
+            return True
+
+        if seq <= LAST_BUY and drawdown > DD_HALT:
+            # ---- washout sniper entries + the one earned add ----
+            med3 = self.universe_median(symbols, 3)
+            sniper_held = [s for s in held if self.sleeve.get(s) == "sniper"]
+            for sym in sniper_held:
+                if sym in sold or sym in self.added:
+                    continue
+                holding = held[sym]
+                pnl = state.value(sym, holding.qty) / holding.cost - 1.0 \
+                    if holding.cost > 0 else 0.0
+                if pnl <= SNIPER_ADD_DIP and self.washout_ready(sym, med3):
+                    if buy(sym, SNIPER_ADD, "sniper"):
+                        self.added.add(sym)
+            if len(sniper_held) < SNIPER_MAX_NAMES and \
+                    self.sniper_entries < SNIPER_MAX_ENTRIES:
+                size = SNIPER_FIRST * (0.5 if drawdown <= DD_DERISK else 1.0)
+                candidates = [s for s in symbols
+                              if s not in held and s not in sold
+                              and seq >= self.cooldown_until.get(s, -1)
+                              and self.washout_ready(s, med3)]
+                # deepest flush first: the most washed-out name bounces hardest
+                candidates.sort(key=lambda s: (self.ret(s, 6) or 0.0, s))
+                for sym in candidates:
+                    if len(sniper_held) >= SNIPER_MAX_NAMES or \
+                            self.sniper_entries >= SNIPER_MAX_ENTRIES:
+                        break
+                    if buy(sym, size, "sniper"):
+                        sniper_held.append(sym)
+                        self.sniper_entries += 1
+
+            # ---- liquid core: trend-filtered participation ----
+            for sym in CORE_SYMBOLS:
+                if sym not in state.symbols or sym in sold:
+                    continue
+                if self.sleeve.get(sym) == "sniper":
+                    continue
+                if seq < self.cooldown_until.get(sym, -1):
+                    continue
+                if not self.core_trend_up(sym):
+                    continue
+                current = state.value(sym, held[sym].qty) if sym in held else 0
+                gap = CORE_TARGET * equity - current
+                if gap > 0.03 * equity:
+                    buy(sym, gap / equity, "core")
 
         # ---- probes: guarantee the 8-trade guardrail ----
-        projected = self.filled_trades + 2 * len(self.probe_names)
+        probe_held = [s for s in held if self.sleeve.get(s) == "probe"]
+        projected = self.filled_trades + 2 * len(probe_held)
         if seq >= PROBE_FROM and projected < 12 and seq % 3 == 0:
             calm = sorted(symbols, key=lambda s: (self.volatility(s), s))
             for sym in calm:
-                if sym in held or sym in sold or sym in book:
+                if sym in held or sym in sold:
                     continue
-                want = int(PROBE_WEIGHT * equity)
-                amount = min(state.impact_capped_amount(sym, want),
-                             state.weight_room(sym), cash_left)
-                if amount >= MIN_NOTIONAL:
-                    orders.append({
-                        "side": "buy", "client_id": state.client_id(),
-                        "symbol": sym,
-                        "notional_quote_units": str(int(amount)),
-                        "max_slippage_bps": SLIPPAGE_BPS})
-                    self.probe_names.add(sym)
-                    self.probe_sent[sym] = seq
+                if buy(sym, PROBE_WEIGHT, "probe"):
                     self.probe_exit[sym] = seq + PROBE_HOLD + 1
+                    self.probe_sent[sym] = seq
                     break
 
         return orders[:state.max_orders]
