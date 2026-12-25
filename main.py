@@ -1,29 +1,33 @@
-"""Cost-aware, regime-gated paper bot for agent-fun/bars-replay/v1.
+"""Sequential near-cap ladder with a causal washout rider.
 
-Cash is the default. Two sleeves, both gated on cross-sectional breadth
-across the whole universe rather than any single symbol's signal:
+Paper bot for agent-fun/bars-replay/v1 (hourly bars, 1-bar latency,
+10bps fee + 5bps slippage per side, 25% max weight per symbol,
+long only, ranked on a future 72h window by net PnL).
 
-  * Capitulation basket - when the median 6h return is deeply negative
-    (broad washout), buy the biggest fallers at capped weight, betting on
-    mean reversion of an over-extended move. A symbol still in free fall
-    on the latest bar is skipped until it stabilises for one bar.
-  * Trend sleeve - when breadth is healthy and median momentum is
-    positive, hold the leaders at smaller weight.
+Design, in one paragraph: cash is the default. A position is never
+opened at full size. The first tranche is roughly half the weight cap,
+and the book only approaches the cap sequentially -- an add tranche is
+earned either by persistence (the trend that justified entry is still
+there two bars later and the position is not underwater) or by the
+washout rider (a held name has dipped hard while cross-sectional
+breadth is already recovering, so the dip is bought once instead of
+stopped out at the lows). Entries themselves are breadth-gated: a
+trend book when most of the universe is rising together, a capitulation
+basket only on a deep broad washout whose fallers have stopped falling.
 
-Exits are mechanical: take-profit, hard stop, trailing stop once a
-position has been meaningfully green, a maximum hold, and a regime-flip
-exit. A drawdown guard de-risks new entries after equity has fallen.
-Round-trip cost is ~30bps (10bps fee + 5bps slippage per side, plus pool
-impact), so entries are infrequent, sized well above the minimum
-notional, and a per-symbol cooldown stops churn after an exit.
+Exits are mechanical and patient: a wide take-profit, a hard stop on
+blended cost, a trailing stop once meaningfully green, a long maximum
+hold, and a regime-break exit. A drawdown guard de-risks, then halts,
+new entries. Cooldowns are long because round-trip cost is ~30bps and
+churn was the previous version's main leak.
 
-Guardrail awareness: the contest needs at least 8 filled trades. Filled
-orders are counted from batch fills; if the window is quiet, small
-scheduled probe trades in the calmest symbols guarantee the count
-without taking real directional risk.
+Guardrails: filled trades are counted from batch fills; in a quiet
+window small probe trades in the calmest symbols guarantee the 8-trade
+minimum without real directional risk. Every buy is clipped by the
+harness weight room so no symbol crosses the 25% cap.
 
-Deterministic: no clock, no environment, no randomness. Decisions depend
-only on bar closes, fills and account state delivered by the harness.
+Deterministic: no clock, no environment, no randomness. Decisions
+depend only on bar closes, fills and account state from the harness.
 """
 
 import os
@@ -32,54 +36,71 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 import makefun_bars
 
-# ---- tunables (fractions, not percent) ----
-CAP_MED6 = -0.025        # median 6h return at/below this = capitulation
-CAP_MED12 = -0.045       # or median 12h return at/below this
-CAP_BREADTH_MAX = 2      # ...with at most this many symbols up over 6h
-CAP_WEIGHT = 0.12        # per-symbol weight in the basket
-CAP_MAX_NAMES = 4
-CAP_DEEP_MED24 = -0.07   # deeper washout: slightly larger basket
-CAP_DEEP_WEIGHT = 0.15
-TREND_MED6 = 0.010       # median 6h return at/above this = healthy trend
-TREND_BREADTH_MIN = 5    # ...with at least this many symbols up over 6h
-TREND_WEIGHT = 0.12
+# ---- entry gates (fractions, not percent) ----
+TREND_MED6 = 0.008        # median 6h return for a trend book
+TREND_MED12 = 0.020       # or a slower, deeper established trend
+TREND_BREADTH_MIN = 5     # of 7 symbols up over the gate horizon
+TREND_FIRST = 0.12        # first tranche weight
 TREND_MAX_NAMES = 3
-MILD_MED3 = 0.008        # milder momentum: smaller, fewer names
-MILD_BREADTH_MIN = 4
-MILD_WEIGHT = 0.10
-MILD_MAX_NAMES = 2
-TAKE_PROFIT = 0.045
-HARD_STOP = -0.035
-TRAIL_ARM = 0.025        # trailing stop arms once peak pnl reaches this
-TRAIL_GAP = 0.018        # ...and fires this far below the peak
-MAX_HOLD = 20            # bars
-COOLDOWN = 3             # bars after an exit before re-entering a symbol
-MAX_EXPOSURE = 0.62      # cap on total position value / equity at entry
-DD_DERISK = -0.06        # equity drawdown from peak: halve new sizes
-DD_HALT = -0.10          # deeper: no new entries at all
-PROBE_START = 28         # seq from which missing trades are probed
+LEADER_MIN_R6 = 0.008     # leader must actually be leading
+LEADER_MAX_R3 = 0.06      # ...but not already vertical (chasing)
+CAP_MED6 = -0.030         # median 6h return at/below = capitulation
+CAP_MED12 = -0.050
+CAP_BREADTH_MAX = 2
+CAP_FIRST = 0.14
+CAP_MAX_NAMES = 3
+FALLER_MIN = -0.12        # faller band: hurt, not destroyed
+FALLER_MAX = -0.025
+LAST_BAR_MIN = -0.006     # faller must have stopped falling
+
+# ---- sequential ladder / washout rider ----
+ADD_TRANCHE = 0.08        # each earned add
+MAX_ADDS = 2              # 0.12 + 2*0.08 = 0.28 -> clipped by weight room
+TARGET_WEIGHT = 0.24      # stay just under the 25% cap
+ADD_MIN_AGE = 2           # bars before a persistence add
+ADD_MIN_PNL = 0.005       # persistence add only into a winning position
+CAP_MAX_TOTAL = 6         # capitulation names per window, hard budget
+CAP_MED3_MIN = -0.010     # washout must be stabilising on 3h to buy it
+RIDER_DIP = -0.025        # held name this far under cost = washout dip
+RIDER_MED3_MIN = -0.005   # ...while 3h breadth is already recovering
+RIDER_BREADTH_MIN = 3
+
+# ---- exits / risk ----
+TAKE_PROFIT = 0.07
+HARD_STOP = -0.045
+TRAIL_ARM = 0.035
+TRAIL_GAP = 0.020
+MAX_HOLD = 30
+COOLDOWN = 8
+MAX_EXPOSURE = 0.85
+DD_DERISK = -0.06
+DD_HALT = -0.10
+PROBE_START = 28
 PROBE_WEIGHT = 0.03
 PROBE_HOLD = 3
-SLIPPAGE_BPS = 250       # generous bound; impact on these pools is small
-CAP_LAST_BAR_MIN = -0.008  # faller must not still be dropping faster than this
-CAP_EARLY_MED3 = -0.03   # fast washout visible on 3h before 6h history exists
-LAST_ENTRY_SEQ = 68      # final window is 72 bars; later buys cannot pay off
+SLIPPAGE_BPS = 250
+LAST_ENTRY_SEQ = 66       # 72-bar window; later buys cannot pay off
+# Att2 note: size is earned sequentially (ladder + rider), never chased
+# in one order; entry quality and a long cooldown cut round-trip churn.
 
 
 class Bot:
     def __init__(self):
-        self.history = {}       # symbol -> list of closes (ints), oldest first
-        self.entry_seq = {}     # symbol -> seq the position was first seen
-        self.sleeve = {}        # symbol -> "cap" | "trend" | "probe"
-        self.peak_pnl = {}      # symbol -> best pnl fraction seen
-        self.cooldown_until = {}  # symbol -> seq
-        self.pending_sleeve = {}  # symbol -> sleeve of an unfilled buy
-        self.probe_exit_seq = {}  # symbol -> seq to sell a probe
+        self.history = {}
+        self.entry_seq = {}
+        self.sleeve = {}
+        self.peak_pnl = {}
+        self.cooldown_until = {}
+        self.pending_sleeve = {}
+        self.probe_exit_seq = {}
+        self.adds = {}          # symbol -> add tranches already used
+        self.rider_used = set() # rider fires at most once per position
+        self.cap_total = 0      # capitulation names bought this window
+        self.last_add_seq = {}
         self.filled_trades = 0
         self.peak_equity = None
         self.seen_positions = set()
 
-    # ---------- feature helpers ----------
     def ret(self, symbol, bars):
         hist = self.history.get(symbol) or []
         if len(hist) <= bars or hist[-1 - bars] <= 0:
@@ -108,7 +129,6 @@ class Bot:
                 moves.append(abs(hist[i] / hist[i - 1] - 1.0))
         return sum(moves) / len(moves) if moves else 9.9
 
-    # ---------- main callback ----------
     def on_batch(self, state, batch):
         seq = state.seq
         for bar in batch["bars"]:
@@ -127,15 +147,13 @@ class Bot:
         drawdown = equity / self.peak_equity - 1.0 if self.peak_equity else 0.0
 
         symbols = sorted(state.symbols.keys())
-        med3, breadth3, rets3 = self.universe_stats(symbols, 3)
+        med3, breadth3, _r3 = self.universe_stats(symbols, 3)
         med6, breadth6, rets6 = self.universe_stats(symbols, 6)
-        med12, _b12, _r12 = self.universe_stats(symbols, 12)
-        med24, _b24, _r24 = self.universe_stats(symbols, 24)
+        med12, breadth12, _r12 = self.universe_stats(symbols, 12)
 
         orders = []
         held = dict(state.positions)
 
-        # Track position age / peak pnl; forget closed positions.
         for sym in list(self.seen_positions):
             if sym not in held:
                 self.seen_positions.discard(sym)
@@ -143,19 +161,25 @@ class Bot:
                 self.peak_pnl.pop(sym, None)
                 self.sleeve.pop(sym, None)
                 self.probe_exit_seq.pop(sym, None)
-        for sym, holding in held.items():
+                self.adds.pop(sym, None)
+                self.last_add_seq.pop(sym, None)
+                self.rider_used.discard(sym)
+        for sym in held:
             if sym not in self.seen_positions:
                 self.seen_positions.add(sym)
                 self.entry_seq[sym] = seq
                 self.peak_pnl[sym] = -9.9
                 self.sleeve.setdefault(sym, "trend")
+                self.adds.setdefault(sym, 0)
 
         # ---- exits first ----
         sold = set()
+        pnl_of = {}
         for sym in sorted(held):
             holding = held[sym]
             value = state.value(sym, holding.qty)
             pnl = value / holding.cost - 1.0 if holding.cost > 0 else 0.0
+            pnl_of[sym] = pnl
             if pnl > self.peak_pnl.get(sym, -9.9):
                 self.peak_pnl[sym] = pnl
             age = seq - self.entry_seq.get(sym, seq)
@@ -169,105 +193,117 @@ class Bot:
                 exit_now = True
             elif age >= MAX_HOLD:
                 exit_now = True
-            elif sleeve == "trend" and med6 is not None and med6 <= -0.015 and pnl < 0.01:
-                exit_now = True  # trend broke under us
-            elif sleeve == "cap" and med6 is not None and med6 >= 0.03 and pnl > 0.005:
-                exit_now = True  # bounce delivered; bank it
+            elif sleeve == "trend" and med6 is not None and med6 <= -0.020 and pnl < 0.01:
+                exit_now = True
+            elif sleeve == "cap" and med6 is not None and med6 >= 0.035 and pnl > 0.008:
+                exit_now = True
             if exit_now:
-                orders.append({
-                    "side": "sell", "symbol": sym, "qty": holding.qty,
-                    "max_slippage_bps": SLIPPAGE_BPS,
-                })
+                orders.append({"side": "sell", "symbol": sym, "qty": holding.qty,
+                               "max_slippage_bps": SLIPPAGE_BPS})
                 sold.add(sym)
                 self.cooldown_until[sym] = seq + COOLDOWN
 
-        # ---- entries ----
+        # ---- buys (first tranches and ladder adds share the clip) ----
         exposure = sum(state.value(s, h.qty) for s, h in held.items() if s not in sold)
         exposure_frac = exposure / equity if equity > 0 else 0.0
-        size_scale = 1.0
-        if drawdown <= DD_DERISK:
-            size_scale = 0.5
+        size_scale = 0.5 if drawdown <= DD_DERISK else 1.0
         halted = drawdown <= DD_HALT
-
-        def try_buy(sym, weight, sleeve):
-            nonlocal exposure_frac
-            if sym in held or sym in sold or sym in self.pending_sleeve:
-                return
-            if seq < self.cooldown_until.get(sym, -1):
-                return
-            if exposure_frac + weight > MAX_EXPOSURE:
-                return
-            notional = int(equity * weight * size_scale)
-            room = state.weight_room(sym)
-            notional = min(notional, room, int(state.cash * 0.98))
-            if notional < 2_000_000:  # keep well above the $1 minimum
-                return
-            orders.append({
-                "side": "buy", "symbol": sym,
-                "notional_quote_units": notional,
-                "max_slippage_bps": SLIPPAGE_BPS,
-            })
-            self.pending_sleeve[sym] = sleeve
-            exposure_frac += weight
-
-        # Assume a 72-bar window: no fresh entries in its last bars. If
-        # bars keep arriving past that, the window is longer than assumed
-        # and entries resume.
         entry_window = seq <= LAST_ENTRY_SEQ or seq > LAST_ENTRY_SEQ + 6
-        if not halted and entry_window and (med6 is not None or med3 is not None):
-            capitulation = (
-                (med6 is not None and med6 <= CAP_MED6 and breadth6 <= CAP_BREADTH_MAX)
-                or (med12 is not None and med12 <= CAP_MED12 and breadth6 <= CAP_BREADTH_MAX)
-                or (med3 is not None and med3 <= CAP_EARLY_MED3 and breadth3 <= 1)
-            )
-            if capitulation:
-                weight = CAP_DEEP_WEIGHT if (med24 is not None and med24 <= CAP_DEEP_MED24) else CAP_WEIGHT
-                faller_rets = rets6 if rets6 else rets3
-                fallers = sorted(faller_rets.items(), key=lambda kv: kv[1])
+
+        def try_buy(sym, weight, sleeve, is_add=False):
+            nonlocal exposure_frac
+            if sym in sold or sym in self.pending_sleeve:
+                return False
+            if not is_add and sym in held:
+                return False
+            if seq < self.cooldown_until.get(sym, -1):
+                return False
+            if exposure_frac + weight > MAX_EXPOSURE:
+                return False
+            if is_add:
+                current = state.value(sym, held[sym].qty) / equity if equity > 0 else 0.0
+                weight = min(weight, TARGET_WEIGHT - current)
+                if weight < 0.02:
+                    return False
+            notional = int(equity * weight * size_scale)
+            notional = min(notional, state.weight_room(sym), int(state.cash * 0.98))
+            if notional < 2_000_000:
+                return False
+            orders.append({"side": "buy", "symbol": sym,
+                           "notional_quote_units": notional,
+                           "max_slippage_bps": SLIPPAGE_BPS})
+            if not is_add:
+                self.pending_sleeve[sym] = sleeve
+            exposure_frac += weight
+            return True
+
+        trend_on = (
+            (med6 is not None and med6 >= TREND_MED6 and breadth6 >= TREND_BREADTH_MIN)
+            or (med12 is not None and med12 >= TREND_MED12 and breadth12 >= TREND_BREADTH_MIN)
+        )
+        capitulation = (
+            (med6 is not None and med6 <= CAP_MED6 and breadth6 <= CAP_BREADTH_MAX)
+            or (med12 is not None and med12 <= CAP_MED12 and breadth6 <= CAP_BREADTH_MAX)
+        )
+
+        if not halted and entry_window:
+            # Ladder adds for names already held.
+            for sym in sorted(held):
+                if sym in sold or self.sleeve.get(sym) == "probe":
+                    continue
+                if self.adds.get(sym, 0) >= MAX_ADDS:
+                    continue
+                if seq - self.last_add_seq.get(sym, -99) < 2:
+                    continue
+                age = seq - self.entry_seq.get(sym, seq)
+                pnl = pnl_of.get(sym, 0.0)
+                persistence = trend_on and age >= ADD_MIN_AGE and pnl >= ADD_MIN_PNL
+                rider = (
+                    pnl <= RIDER_DIP and sym not in self.rider_used
+                    and med3 is not None
+                    and med3 >= RIDER_MED3_MIN and breadth3 >= RIDER_BREADTH_MIN
+                )
+                if persistence or rider:
+                    if try_buy(sym, ADD_TRANCHE, self.sleeve.get(sym, "trend"), is_add=True):
+                        self.adds[sym] = self.adds.get(sym, 0) + 1
+                        self.last_add_seq[sym] = seq
+                        if rider and not persistence:
+                            self.rider_used.add(sym)
+
+            # First tranches.
+            if capitulation and self.cap_total < CAP_MAX_TOTAL and (
+                    med3 is None or med3 >= CAP_MED3_MIN):
+                fallers = sorted(rets6.items(), key=lambda kv: kv[1])
                 bought = 0
                 for sym, r6 in fallers:
-                    if bought >= CAP_MAX_NAMES:
+                    if bought >= CAP_MAX_NAMES or self.cap_total >= CAP_MAX_TOTAL:
                         break
-                    if r6 > -0.02:
-                        continue  # only genuine fallers join the basket
+                    if not (FALLER_MIN <= r6 <= FALLER_MAX):
+                        continue
                     last = self.ret(sym, 1)
-                    if last is not None and last < CAP_LAST_BAR_MIN:
-                        continue  # still in free fall; wait for a steadier bar
-                    before = len(orders)
-                    try_buy(sym, weight, "cap")
-                    if len(orders) > before:
+                    if last is not None and last < LAST_BAR_MIN:
+                        continue
+                    if try_buy(sym, CAP_FIRST, "cap"):
                         bought += 1
-            elif med6 is not None and med6 >= TREND_MED6 and breadth6 >= TREND_BREADTH_MIN:
+                        self.cap_total += 1
+            elif trend_on:
                 leaders = sorted(rets6.items(), key=lambda kv: -kv[1])
                 bought = 0
                 for sym, r6 in leaders:
                     if bought >= TREND_MAX_NAMES:
                         break
-                    if r6 <= 0.005:
+                    if r6 <= LEADER_MIN_R6:
+                        continue
+                    r3 = self.ret(sym, 3)
+                    if r3 is not None and r3 >= LEADER_MAX_R3:
                         continue
                     r24 = self.ret(sym, 24)
                     if r24 is not None and r24 < -0.02:
-                        continue  # bounce inside a downtrend, not a leader
-                    before = len(orders)
-                    try_buy(sym, TREND_WEIGHT, "trend")
-                    if len(orders) > before:
-                        bought += 1
-            elif med3 is not None and med3 >= MILD_MED3 and breadth3 >= MILD_BREADTH_MIN:
-                leaders = sorted(rets3.items(), key=lambda kv: -kv[1])
-                bought = 0
-                for sym, r3 in leaders:
-                    if bought >= MILD_MAX_NAMES:
-                        break
-                    if r3 <= 0.004:
                         continue
-                    before = len(orders)
-                    try_buy(sym, MILD_WEIGHT, "trend")
-                    if len(orders) > before:
+                    if try_buy(sym, TREND_FIRST, "trend"):
                         bought += 1
 
         # ---- probe trades: guarantee the 8-trade guardrail ----
-        # Count filled trades plus buys already decided (each will also
-        # need its sell). Probe early enough that probes can complete.
         projected = self.filled_trades + 2 * len(self.pending_sleeve) + 2 * len(
             [s for s in held if self.sleeve.get(s) == "probe"])
         if seq >= PROBE_START and projected < 10 and seq % 4 == 0:
@@ -275,9 +311,7 @@ class Bot:
             for sym in calm:
                 if sym in held or sym in sold:
                     continue
-                before = len(orders)
-                try_buy(sym, PROBE_WEIGHT, "probe")
-                if len(orders) > before:
+                if try_buy(sym, PROBE_WEIGHT, "probe"):
                     self.probe_exit_seq[sym] = seq + PROBE_HOLD + 1
                     break
 
